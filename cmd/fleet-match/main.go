@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"github.com/yafi-s/fleet-match/dispatch"
 	"io"
@@ -21,7 +22,12 @@ type input struct {
 	Requests []dispatch.Request
 }
 
-func run() error {
+func run(objective string) error {
+	objectives := map[string]dispatch.Objective{"wait": dispatch.MinWait, "travel": dispatch.MinTravel}
+	chosen, ok := objectives[objective]
+	if !ok {
+		return fmt.Errorf("unknown objective %q", objective)
+	}
 	data, err := io.ReadAll(io.LimitReader(os.Stdin, (32<<20)+1))
 	if err != nil {
 		return err
@@ -45,14 +51,16 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	result, err := dispatch.Solve(ctx, g, in.Now, in.Drivers, in.Requests)
+	result, err := dispatch.SolveFor(ctx, g, in.Now, in.Drivers, in.Requests, chosen)
 	if err != nil {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(result)
 }
 func main() {
-	if err := run(); err != nil {
+	objective := flag.String("objective", "wait", "tie-break among assignments serving the most riders: wait or travel")
+	flag.Parse()
+	if err := run(*objective); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
