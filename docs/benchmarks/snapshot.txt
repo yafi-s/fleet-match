@@ -1,0 +1,15 @@
+goos: linux
+goarch: amd64
+pkg: github.com/yafi-s/fleet-match/dispatch
+cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
+BenchmarkSnapshot/after-4         	     110	   5383655 ns/op	 5203118 B/op	     313 allocs/op
+BenchmarkSnapshot/after-4         	     100	   5653068 ns/op	 5203110 B/op	     313 allocs/op
+BenchmarkSnapshot/after-4         	     115	   4887921 ns/op	 5203110 B/op	     313 allocs/op
+BenchmarkSnapshot/after-4         	     118	   5413513 ns/op	 5203114 B/op	     313 allocs/op
+BenchmarkSnapshot/after-4         	      98	   5731011 ns/op	 5203101 B/op	     313 allocs/op
+BenchmarkSnapshot/before-4        	      98	   6097616 ns/op	 5319621 B/op	   30272 allocs/op
+BenchmarkSnapshot/before-4        	      98	   5498619 ns/op	 5319614 B/op	   30272 allocs/op
+BenchmarkSnapshot/before-4        	     100	   5643629 ns/op	 5319615 B/op	   30272 allocs/op
+BenchmarkSnapshot/before-4        	     100	   5864267 ns/op	 5319621 B/op	   30272 allocs/op
+BenchmarkSnapshot/before-4        	     100	   5915088 ns/op	 5319619 B/op	   30272 allocs/op
+PASS

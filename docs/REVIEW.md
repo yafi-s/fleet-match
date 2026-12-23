@@ -12,6 +12,11 @@ Read the independent exhaustive oracle and the Floyd–Warshall routing oracle.
 Identify which bugs each can catch and which large-instance behaviors neither
 establishes. Inspect why randomizing input entity order must preserve the result.
 
+Run `go run ./cmd/simulate -quick` and explain why an optimal matcher can serve
+fewer riders over two hours than a greedy one. Then explain why `MinWait` prefers
+the newest rider when drivers are scarce, and why no static batch in which everyone
+asked at time zero can reveal it.
+
 A substantive extension is versioned assignment application: atomically reserve
 drivers only if both graph and driver-state revisions still match. Model duplicate
 submissions and partial failures before adding a network API.
