@@ -1,10 +1,14 @@
 package dispatch
 
 import (
-	"container/heap"
+	"cmp"
 	"context"
 	"errors"
-	"sort"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 type Driver struct {
@@ -34,25 +38,44 @@ type Result struct {
 	FeasiblePairs  int      `json:"feasible_pairs"`
 	RoutingQueries int      `json:"routing_queries"`
 }
-type pair struct {
-	driver, request      int
-	pickup, finish, cost int64
+
+// Objective says which assignment to prefer among those serving the most riders.
+type Objective int
+
+const (
+	// MinWait minimizes total pickup time minus request time. When drivers are
+	// scarce the time a rider has already waited counts against serving them, so
+	// new riders displace old ones.
+	MinWait Objective = iota
+	// MinTravel minimizes total time from now to pickup. It ranks every
+	// assignment of the same riders as MinWait does, but ignores rider age when
+	// choosing whom to serve.
+	MinTravel
+)
+
+type candidate struct {
+	driver int32
+	pickup int64
 }
+
+const unrouted int64 = -1
+
 type prepared struct {
 	drivers  []Driver
 	requests []Request
-	pairs    []pair
+	pairs    [][]candidate // by request, in driver order
+	trips    []int64       // pickup to dropoff, or unrouted
 	queries  int
 }
 
 func prepare(ctx context.Context, g *Graph, now int64, drivers []Driver, requests []Request) (prepared, error) {
-	p := prepared{drivers: append([]Driver(nil), drivers...), requests: append([]Request(nil), requests...)}
+	p := prepared{drivers: slices.Clone(drivers), requests: slices.Clone(requests)}
 	if g == nil || now < 0 || now > maxTime || len(drivers) > 1000 || len(requests) > 1000 {
 		return p, errors.New("invalid batch limits")
 	}
-	sort.Slice(p.drivers, func(i, j int) bool { return p.drivers[i].ID < p.drivers[j].ID })
-	sort.Slice(p.requests, func(i, j int) bool { return p.requests[i].ID < p.requests[j].ID })
-	nodes := len(g.adjacency)
+	slices.SortFunc(p.drivers, func(a, b Driver) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(p.requests, func(a, b Request) int { return strings.Compare(a.ID, b.ID) })
+	nodes := g.nodes()
 	for i, d := range p.drivers {
 		if d.ID == "" || d.Node < 0 || d.Node >= nodes || d.AvailableAt < 0 || d.AvailableAt > maxTime || (i > 0 && d.ID == p.drivers[i-1].ID) {
 			return p, errors.New("invalid/duplicate driver")
@@ -63,174 +86,259 @@ func prepare(ctx context.Context, g *Graph, now int64, drivers []Driver, request
 			return p, errors.New("invalid/duplicate request")
 		}
 	}
-	// One bounded routing vector at a time. Cache only trip durations and candidate
-	// edges, not O((drivers+requests)*nodes) full distance matrices.
-	trips := make([]int64, len(p.requests))
-	byPickup := map[int][]int{}
+	if err := ctx.Err(); err != nil {
+		return p, err
+	}
+	p.pairs = make([][]candidate, len(p.requests))
+	p.trips = make([]int64, len(p.requests))
+	if len(p.drivers) == 0 || len(p.requests) == 0 {
+		return p, nil
+	}
+	if err := p.findPairs(ctx, g, now); err != nil {
+		return p, err
+	}
+	// A rider who cannot reach the dropoff is infeasible. Within a component that
+	// cannot happen, so only the rest need a route before matching.
+	var unsure []int32
 	for j, r := range p.requests {
-		byPickup[r.Pickup] = append(byPickup[r.Pickup], j)
-	}
-	for origin, indices := range byPickup {
-		dist, err := g.Distances(ctx, origin)
-		if err != nil {
-			return p, err
-		}
-		p.queries++
-		for _, j := range indices {
-			trips[j] = dist[p.requests[j].Dropoff]
+		p.trips[j] = unrouted
+		if len(p.pairs[j]) > 0 && g.component[r.Pickup] != g.component[r.Dropoff] {
+			unsure = append(unsure, int32(j))
 		}
 	}
-	for i, d := range p.drivers {
-		dist, err := g.Distances(ctx, d.Node)
-		if err != nil {
-			return p, err
-		}
-		p.queries++
-		for j, r := range p.requests {
-			if !Reachable(dist[r.Pickup]) || !Reachable(trips[j]) {
-				continue
-			}
-			pickup := max(now, d.AvailableAt) + dist[r.Pickup]
-			if pickup > r.LatestPickup {
-				continue
-			}
-			p.pairs = append(p.pairs, pair{i, j, pickup, pickup + trips[j], pickup - r.RequestedAt})
+	if err := p.routeTrips(ctx, g, unsure); err != nil {
+		return p, err
+	}
+	for _, j := range unsure {
+		if !Reachable(p.trips[j]) {
+			p.pairs[j] = nil
 		}
 	}
 	return p, nil
 }
 
-type residual struct {
-	to, reverse, capacity int
-	cost                  int64
+// routeTrips fills in trip durations. The searches are independent, so they are
+// shared among up to GOMAXPROCS goroutines; the result does not depend on how.
+func (p *prepared) routeTrips(ctx context.Context, g *Graph, requests []int32) error {
+	workers := min(runtime.GOMAXPROCS(0), len(requests))
+	errs := make([]error, workers)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for w := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			forward, backward := newSearch(g.nodes()), newSearch(g.nodes())
+			for {
+				k := int(next.Add(1)) - 1
+				if k >= len(requests) {
+					return
+				}
+				j := requests[k]
+				p.trips[j], errs[w] = between(ctx, g, forward, backward, p.requests[j].Pickup, p.requests[j].Dropoff)
+				if errs[w] != nil {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	p.queries += len(requests)
+	return errors.Join(errs...)
 }
-type network [][]residual
 
-func (n network) add(from, to int, cost int64) {
-	n[from] = append(n[from], residual{to, len(n[to]), 1, cost})
-	n[to] = append(n[to], residual{from, len(n[from]) - 1, 0, -cost})
+// findPairs records every driver who can reach each pickup by its deadline. It
+// searches from whichever side has fewer distinct nodes, and stops each search
+// at the latest useful arrival or once every node on the other side is settled.
+// Neither stop can drop a feasible pair.
+func (p *prepared) findPairs(ctx context.Context, g *Graph, now int64) error {
+	s := newSearch(g.nodes())
+	driversAt, requestsAt := map[int32][]int32{}, map[int32][]int32{}
+	earliest, latest := infinity, int64(-1)
+	for i, d := range p.drivers {
+		driversAt[int32(d.Node)] = append(driversAt[int32(d.Node)], int32(i))
+		earliest = min(earliest, max(now, d.AvailableAt))
+	}
+	for j, r := range p.requests {
+		requestsAt[int32(r.Pickup)] = append(requestsAt[int32(r.Pickup)], int32(j))
+		latest = max(latest, r.LatestPickup)
+	}
+	sources, targets, arcs := requestsAt, driversAt, &g.in
+	fromDrivers := len(driversAt) < len(requestsAt)
+	if fromDrivers {
+		sources, targets, arcs = driversAt, requestsAt, &g.out
+	}
+	for source, here := range sources {
+		budget := int64(-1)
+		for _, k := range here {
+			if fromDrivers {
+				budget = max(budget, latest-max(now, p.drivers[k].AvailableAt))
+			} else {
+				budget = max(budget, p.requests[k].LatestPickup-earliest)
+			}
+		}
+		if budget < 0 {
+			continue
+		}
+		p.queries++
+		s.start(int(source))
+		for left := len(targets); left > 0 && s.frontier() <= budget; {
+			if err := s.poll(ctx); err != nil {
+				return err
+			}
+			u, ok := s.settle(arcs)
+			if !ok {
+				break
+			}
+			there := targets[u.node]
+			if len(there) == 0 {
+				continue
+			}
+			left--
+			for _, a := range here {
+				for _, b := range there {
+					i, j := b, a
+					if fromDrivers {
+						i, j = a, b
+					}
+					pickup := max(now, p.drivers[i].AvailableAt) + u.distance
+					if pickup <= p.requests[j].LatestPickup {
+						p.pairs[j] = append(p.pairs[j], candidate{i, pickup})
+					}
+				}
+			}
+		}
+	}
+	for _, row := range p.pairs {
+		slices.SortFunc(row, func(a, b candidate) int { return int(a.driver - b.driver) })
+	}
+	return nil
 }
 
 // Solve lexicographically maximizes matched requests, then minimizes total pickup
 // wait. It does not sacrifice a feasible rider to improve the average of others.
 func Solve(ctx context.Context, g *Graph, now int64, drivers []Driver, requests []Request) (Result, error) {
+	return SolveFor(ctx, g, now, drivers, requests, MinWait)
+}
+
+// SolveFor is Solve with an explicit secondary objective.
+func SolveFor(ctx context.Context, g *Graph, now int64, drivers []Driver, requests []Request, objective Objective) (Result, error) {
+	if objective != MinWait && objective != MinTravel {
+		return Result{}, errors.New("unknown objective")
+	}
 	p, err := prepare(ctx, g, now, drivers, requests)
 	if err != nil {
 		return Result{}, err
 	}
-	d, r := len(p.drivers), len(p.requests)
-	source, sink := d+r, d+r+1
-	net := make(network, d+r+2)
-	for i := 0; i < d; i++ {
-		net.add(source, i, 0)
-	}
-	for j := 0; j < r; j++ {
-		net.add(d+j, sink, 0)
-	}
-	type edgeRef struct{ from, index int }
-	refs := make([]edgeRef, len(p.pairs))
-	for i, e := range p.pairs {
-		refs[i] = edgeRef{e.driver, len(net[e.driver])}
-		net.add(e.driver, d+e.request, e.cost)
-	}
-	potential := make([]int64, len(net))
-	for {
-		if err := ctx.Err(); err != nil {
-			return Result{}, err
-		}
-		dist := make([]int64, len(net))
-		prevNode, prevEdge := make([]int, len(net)), make([]int, len(net))
-		for i := range dist {
-			dist[i] = infinity
-			prevNode[i] = -1
-		}
-		dist[source] = 0
-		q := queue{{source, 0}}
-		for len(q) > 0 {
-			if err := ctx.Err(); err != nil {
-				return Result{}, err
-			}
-			u := heap.Pop(&q).(item)
-			if u.distance != dist[u.node] {
-				continue
-			}
-			for i, e := range net[u.node] {
-				if e.capacity == 0 {
-					continue
-				}
-				reduced := e.cost + potential[u.node] - potential[e.to]
-				if reduced < 0 {
-					return Result{}, errors.New("negative reduced cost invariant")
-				}
-				next := u.distance + reduced
-				if next < dist[e.to] {
-					dist[e.to] = next
-					prevNode[e.to] = u.node
-					prevEdge[e.to] = i
-					heap.Push(&q, item{e.to, next})
-				}
-			}
-		}
-		if prevNode[sink] < 0 {
-			break
-		}
-		for i := range potential {
-			if dist[i] < infinity {
-				potential[i] += dist[i]
-			}
-		}
-		for v := sink; v != source; {
-			u, i := prevNode[v], prevEdge[v]
-			back := net[u][i].reverse
-			net[u][i].capacity--
-			net[v][back].capacity++
-			v = u
+	since := make([]int64, len(p.requests))
+	for j, r := range p.requests {
+		since[j] = now
+		if objective == MinWait {
+			since[j] = r.RequestedAt
 		}
 	}
-	chosen := []pair{}
-	for i, ref := range refs {
-		if net[ref.from][ref.index].capacity == 0 {
-			chosen = append(chosen, p.pairs[i])
-		}
+	a, err := assign(ctx, p.pairs, since, len(p.drivers))
+	if err != nil {
+		return Result{}, err
 	}
-	return result(g, p, chosen), nil
+	return p.result(ctx, g, a.driverOf)
 }
 
-// Greedy is a deterministic request-order nearest-eligible-driver baseline.
+// Greedy serves requests oldest first (ties by ID), each with the free driver who
+// can arrive soonest.
 func Greedy(ctx context.Context, g *Graph, now int64, drivers []Driver, requests []Request) (Result, error) {
 	p, err := prepare(ctx, g, now, drivers, requests)
 	if err != nil {
 		return Result{}, err
 	}
-	used := make([]bool, len(p.drivers))
-	chosen := []pair{}
-	for j := range p.requests {
-		best := -1
-		for i, e := range p.pairs {
-			if e.request == j && !used[e.driver] && (best < 0 || e.cost < p.pairs[best].cost) {
-				best = i
+	order := make([]int, len(p.requests))
+	for j := range order {
+		order[j] = j
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return cmp.Compare(p.requests[a].RequestedAt, p.requests[b].RequestedAt)
+	})
+	used, driverOf := make([]bool, len(p.drivers)), unmatched(len(p.requests))
+	for _, j := range order {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+		best := infinity
+		for _, c := range p.pairs[j] {
+			if !used[c.driver] && c.pickup < best {
+				best, driverOf[j] = c.pickup, c.driver
 			}
 		}
-		if best >= 0 {
-			chosen = append(chosen, p.pairs[best])
-			used[p.pairs[best].driver] = true
+		if driverOf[j] >= 0 {
+			used[driverOf[j]] = true
 		}
 	}
-	return result(g, p, chosen), nil
+	return p.result(ctx, g, driverOf)
 }
-func result(g *Graph, p prepared, chosen []pair) Result {
-	out := Result{GraphVersion: g.version, Matches: []Match{}, Unassigned: []string{}, FeasiblePairs: len(p.pairs), RoutingQueries: p.queries}
-	assigned := map[int]bool{}
-	for _, e := range chosen {
-		out.Matches = append(out.Matches, Match{p.drivers[e.driver].ID, p.requests[e.request].ID, e.pickup, e.finish, e.cost})
-		out.TotalWait += e.cost
-		assigned[e.request] = true
+
+// GreedyNearest repeatedly commits the driver and rider who can meet soonest
+// (ties by request, then driver ID).
+func GreedyNearest(ctx context.Context, g *Graph, now int64, drivers []Driver, requests []Request) (Result, error) {
+	p, err := prepare(ctx, g, now, drivers, requests)
+	if err != nil {
+		return Result{}, err
 	}
-	for j, r := range p.requests {
-		if !assigned[j] {
-			out.Unassigned = append(out.Unassigned, r.ID)
+	type pair struct {
+		candidate
+		request int32
+	}
+	var pairs []pair
+	for j, row := range p.pairs {
+		for _, c := range row {
+			pairs = append(pairs, pair{c, int32(j)})
 		}
 	}
-	sort.Slice(out.Matches, func(i, j int) bool { return out.Matches[i].Request < out.Matches[j].Request })
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	slices.SortStableFunc(pairs, func(a, b pair) int { return cmp.Compare(a.pickup, b.pickup) })
+	used, driverOf := make([]bool, len(p.drivers)), unmatched(len(p.requests))
+	for _, c := range pairs {
+		if !used[c.driver] && driverOf[c.request] < 0 {
+			used[c.driver], driverOf[c.request] = true, c.driver
+		}
+	}
+	return p.result(ctx, g, driverOf)
+}
+
+func unmatched(n int) []int32 {
+	out := make([]int32, n)
+	for i := range out {
+		out[i] = -1
+	}
 	return out
+}
+
+func (p *prepared) result(ctx context.Context, g *Graph, driverOf []int32) (Result, error) {
+	var served []int32
+	for j, i := range driverOf {
+		if i >= 0 && p.trips[j] == unrouted {
+			served = append(served, int32(j))
+		}
+	}
+	if err := p.routeTrips(ctx, g, served); err != nil {
+		return Result{}, err
+	}
+	out := Result{GraphVersion: g.version, Matches: []Match{}, Unassigned: []string{}, RoutingQueries: p.queries}
+	for j, r := range p.requests {
+		out.FeasiblePairs += len(p.pairs[j])
+		i := driverOf[j]
+		if i < 0 {
+			out.Unassigned = append(out.Unassigned, r.ID)
+			continue
+		}
+		for _, c := range p.pairs[j] {
+			if c.driver == i {
+				wait := c.pickup - r.RequestedAt
+				out.Matches = append(out.Matches, Match{p.drivers[i].ID, r.ID, c.pickup, c.pickup + p.trips[j], wait})
+				out.TotalWait += wait
+			}
+		}
+	}
+	return out, ctx.Err()
 }

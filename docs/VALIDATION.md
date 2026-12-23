@@ -1,5 +1,21 @@
 # Validation record
 
+## Current solver and simulator
+
+Local run on 2026-12-23, Linux, Go 1.27.5: `gofmt`, `go vet` and `go test -race`
+passed, and `FuzzSolverMatchesOriginal` ran 109,444 inputs in 60 s without a
+mismatch. CI results for this revision are not recorded here.
+
+- 2,000 random batches per test run against the original solver: same riders served,
+  total wait and feasible pairs, with every match rechecked by the original router.
+  Inputs include ties, zero-cost cycles, closures, unreachable nodes and busy drivers.
+- Duality certificates on batches up to 1,000 × 1,000 and at the largest legal times.
+- Point-to-point routes and components against full Dijkstra on 300 random graphs.
+- Cancellation forced at every context check in each solver entry point.
+- Simulated trips replayed for physical consistency, and one timeline worked by hand.
+
+## Original implementation
+
 Implementation commit: `a7e0a253a064d3003307c45c8a386a5357f2129b`.
 
 [GitHub CI run](https://github.com/yafi-s/fleet-match/actions/runs/33942495110)

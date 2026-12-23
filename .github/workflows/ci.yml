@@ -17,6 +17,12 @@ jobs:
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race -cover ./...
-      - run: go build ./cmd/fleet-match ./cmd/experiment
+      - run: go build ./...
       - run: go run ./cmd/fleet-match < examples/batch.json
       - run: go run ./cmd/experiment
+      - run: go test -run '^$' -fuzz FuzzSolverMatchesOriginal -fuzztime 15s ./dispatch
+      - run: go run ./cmd/scale -quick
+      - run: |
+          go run ./cmd/simulate -quick -seeds 2 > a.jsonl
+          GOMAXPROCS=1 go run ./cmd/simulate -quick -seeds 2 > b.jsonl
+          cmp a.jsonl b.jsonl
